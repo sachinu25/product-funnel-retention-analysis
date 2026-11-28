@@ -4,6 +4,8 @@ Where do users drop off before buying, which users and channels convert, and do 
 This project answers those product questions using **one year of real Google Analytics 360 data**
 from the Google Merchandise Store, queried directly in **Google BigQuery**.
 
+**🔗 Live dashboard: https://sachin-product-funnel.streamlit.app**
+
 ![Funnel](images/funnel_overall.png)
 
 ## Business questions

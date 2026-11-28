@@ -28,7 +28,12 @@ def load(name: str) -> pd.DataFrame:
 try:
     ov = load("overview").iloc[0]
 except FileNotFoundError:
-    st.error("No data found. Run `python analysis.py --project YOUR_GCP_PROJECT_ID` first.")
+    st.title("📊 Product Funnel & Retention Analysis")
+    st.info(
+        "The BigQuery results for this dashboard are being refreshed. Please check back shortly. "
+        "Code and SQL: [github.com/sachinu25/product-funnel-retention-analysis]"
+        "(https://github.com/sachinu25/product-funnel-retention-analysis)"
+    )
     st.stop()
 
 funnel, dev, ret, ch = load("funnel"), load("funnel_device"), load("retention"), load("channels")
