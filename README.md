@@ -28,7 +28,14 @@ from the Google Merchandise Store, queried directly in **Google BigQuery**.
 | 3 | `sql/03_funnel_by_device.sql` | Funnel split by desktop / mobile / tablet | Same as above + segmentation |
 | 4 | `sql/04_retention_cohorts.sql` | Weekly new-user cohorts and week-N retention | `DATE_TRUNC`, `DATE_DIFF`, `FIRST_VALUE()` window function |
 | 5 | `sql/05_channel_performance.sql` | Conversion, bounce rate and revenue by acquisition channel | Grouped KPIs |
-| 6 | `analysis.py` | Runs the queries, two-proportion **z-test** (desktop vs. mobile), retention curve, charts, report | pandas, SciPy, Matplotlib, `google-cloud-bigquery` |
+| 6 | `sql/06_new_vs_returning.sql` | Conversion and revenue: new vs. returning sessions | Conditional aggregation |
+| 7 | `sql/07_time_to_purchase.sql` | Sessions and days until a new user's first purchase | `ARRAY_AGG(... ORDER BY ... LIMIT 1)`, CASE bucketing |
+| 8 | `sql/08_category_funnel.sql` | Product-category funnel (view → cart → purchase) | Double `UNNEST` (hits → products) |
+| 9 | `sql/09_hour_dow_conversion.sql` | Sessions and conversion by day of week × hour | Correlated subquery on nested arrays |
+| 10 | `sql/10_daily_kpis.sql` | Daily KPI trend with 7-day rolling metrics | Named `WINDOW`, rolling `AVG`/`SUM` |
+| 11 | `analysis.py` | Runs the queries, two-proportion **z-test** (desktop vs. mobile), retention curve, charts, report | pandas, SciPy, Matplotlib, `google-cloud-bigquery` |
+| 12 | `analysis.py` | **A/B test sample-size planner** for the weakest funnel step (α = 0.05, power = 0.8) | SciPy |
+| 13 | `app.py` | **Interactive Streamlit dashboard**: funnel by device, cohort heatmap, segments, trends, experiment planner | Streamlit, Plotly |
 
 **Definitions**
 - *Strict funnel:* a session counts at a step only if it also reached every earlier step.
@@ -64,6 +71,10 @@ Full tables and every chart: [`reports/results.md`](reports/results.md)
    ```
    This saves query results to `data/`, charts to `images/`, the full write-up to `reports/results.md`, and refreshes the **Key findings** above.
    Re-run without `--project` to rebuild charts from the cached CSVs.
+4. Launch the dashboard:
+   ```bash
+   streamlit run app.py
+   ```
 
 You can also paste any file from `sql/` straight into the BigQuery console.
 
@@ -75,7 +86,8 @@ You can also paste any file from `sql/` straight into the BigQuery console.
 ## Project structure
 ```
 ├── sql/                 # BigQuery Standard SQL, one file per question
-├── analysis.py          # runs queries, stats test, charts, report
+├── analysis.py          # runs queries, stats tests, sample-size planner, charts, report
+├── app.py               # interactive Streamlit dashboard
 ├── data/                # cached query results (CSV)
 ├── images/              # charts
 ├── reports/results.md   # full results write-up

@@ -43,6 +43,11 @@ QUERIES = {
     "funnel_device": "03_funnel_by_device.sql",
     "retention": "04_retention_cohorts.sql",
     "channels": "05_channel_performance.sql",
+    "new_vs_returning": "06_new_vs_returning.sql",
+    "time_to_purchase": "07_time_to_purchase.sql",
+    "categories": "08_category_funnel.sql",
+    "hour_dow": "09_hour_dow_conversion.sql",
+    "daily": "10_daily_kpis.sql",
 }
 
 STEPS = ["sessions", "product_views", "add_to_cart", "checkouts", "purchases"]
@@ -94,6 +99,15 @@ def two_proportion_ztest(x1, n1, x2, n2):
     se_diff = np.sqrt(p1 * (1 - p1) / n1 + p2 * (1 - p2) / n2)
     ci = (p1 - p2 - 1.96 * se_diff, p1 - p2 + 1.96 * se_diff)
     return {"p1": p1, "p2": p2, "diff": p1 - p2, "z": z, "p_value": p_value, "ci": ci, "lift": p1 / p2 if p2 else np.nan}
+
+
+def ab_sample_size(p_base, rel_lift=0.10, alpha=0.05, power=0.80):
+    """Sessions needed per variant to detect a relative lift in a conversion rate (two-sided)."""
+    p_new = p_base * (1 + rel_lift)
+    z_a, z_b = norm.ppf(1 - alpha / 2), norm.ppf(power)
+    p_bar = (p_base + p_new) / 2
+    n = (z_a * np.sqrt(2 * p_bar * (1 - p_bar)) + z_b * np.sqrt(p_base * (1 - p_base) + p_new * (1 - p_new))) ** 2
+    return int(np.ceil(n / (p_new - p_base) ** 2))
 
 
 def retention_matrix(ret: pd.DataFrame, end_date: pd.Timestamp) -> pd.DataFrame:
@@ -198,6 +212,84 @@ def chart_channels(ch: pd.DataFrame) -> None:
     ax.set_title("Session conversion rate by acquisition channel")
     fig.tight_layout()
     fig.savefig(IMG_DIR / "channel_conversion.png")
+    plt.close(fig)
+
+
+def chart_daily(daily: pd.DataFrame) -> None:
+    daily = daily.copy()
+    daily["day"] = pd.to_datetime(daily["day"])
+    fig, ax1 = plt.subplots(figsize=(10, 4))
+    ax1.plot(daily["day"], daily["sessions"], color=COLORS["muted"], lw=0.8, label="Daily sessions")
+    ax1.plot(daily["day"], daily["sessions_7d_avg"], color=COLORS["primary"], lw=2, label="7-day avg sessions")
+    ax1.set_ylabel("Sessions")
+    ax2 = ax1.twinx()
+    ax2.plot(daily["day"], daily["conversion_rate_7d"], color=COLORS["accent"], lw=2, label="7-day conversion rate")
+    ax2.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.1%}"))
+    ax2.set_ylabel("Conversion rate (7-day)")
+    ax2.spines["right"].set_visible(True)
+    lines = ax1.get_legend_handles_labels()[0] + ax2.get_legend_handles_labels()[0]
+    labels = ax1.get_legend_handles_labels()[1] + ax2.get_legend_handles_labels()[1]
+    ax1.legend(lines, labels, frameon=False, loc="upper left", fontsize=8)
+    ax1.set_title("Traffic vs. conversion over time")
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "daily_trend.png")
+    plt.close(fig)
+
+
+def chart_hour_dow(hd: pd.DataFrame) -> None:
+    order = hd.drop_duplicates("dow_num").sort_values("dow_num")["day_of_week"].tolist()
+    fig, axes = plt.subplots(1, 2, figsize=(12, 3.8))
+    for ax, col, title, fmt in [
+        (axes[0], "sessions", "Sessions by day x hour", lambda v, _: f"{v:,.0f}"),
+        (axes[1], "conversion_rate", "Conversion rate by day x hour", lambda v, _: f"{v:.1%}"),
+    ]:
+        m = hd.pivot(index="day_of_week", columns="hour", values=col).reindex(order).reindex(columns=range(24))
+        im = ax.imshow(m.values, aspect="auto", cmap="Blues")
+        ax.set_yticks(range(len(order)))
+        ax.set_yticklabels(order)
+        ax.set_xticks(range(0, 24, 3))
+        ax.set_xlabel("Hour of day (local)")
+        ax.set_title(title)
+        fig.colorbar(im, ax=ax, format=plt.FuncFormatter(fmt))
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "hour_dow_heatmap.png")
+    plt.close(fig)
+
+
+def short_category(c: str) -> str:
+    parts = [p for p in str(c).split("/") if p and p.lower() != "home"]
+    return parts[-1] if parts else str(c)
+
+
+def chart_categories(cat: pd.DataFrame) -> None:
+    cat = cat.copy()
+    cat["label"] = cat["category"].map(short_category)
+    cat = cat.sort_values("view_to_cart_rate")
+    fig, ax = plt.subplots(figsize=(8, 0.35 * len(cat) + 1.2))
+    ax.barh(cat["label"], cat["view_to_cart_rate"], color=COLORS["primary"])
+    for i, (r, v) in enumerate(zip(cat["view_to_cart_rate"], cat["view_sessions"])):
+        ax.text(r, i, f"  {r:.1%}  ({v:,} viewing sessions)", va="center", fontsize=8)
+    ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
+    ax.set_xlim(0, cat["view_to_cart_rate"].max() * 1.6)
+    ax.set_title("View → add-to-cart rate by product category")
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "category_cart_rate.png")
+    plt.close(fig)
+
+
+def chart_time_to_purchase(ttp: pd.DataFrame) -> None:
+    ttp = ttp.sort_values("bucket_order")
+    fig, ax = plt.subplots(figsize=(7, 3.5))
+    share = ttp["buyers"] / ttp["buyers"].sum()
+    ax.bar(ttp["sessions_to_first_purchase"], share, color=COLORS["primary"])
+    for i, (sh, d) in enumerate(zip(share, ttp["avg_days_to_purchase"])):
+        ax.text(i, sh, f"{sh:.0%}\n~{d:.0f} days", ha="center", va="bottom", fontsize=8)
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
+    ax.set_ylim(0, share.max() * 1.3)
+    ax.set_ylabel("Share of first-time buyers")
+    ax.set_title("Which session do new users first buy in?")
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "time_to_purchase.png")
     plt.close(fig)
 
 
@@ -308,6 +400,88 @@ def build_findings(d: dict) -> tuple[str, str]:
     report.append("\n\n![Channels](../images/channel_conversion.png)\n")
 
     charts = dict(f=f, dev=dev, mat=mat, curve=curve, ch=ch)
+    return extend_findings(d, f, worst_idx, worst_step, insights, recs, report, charts)
+
+
+def extend_findings(d, f, worst_idx, worst_step, insights, recs, report, charts):
+    """Adds the deeper-dive analyses (06-10) and the experiment design."""
+    nvr = d["new_vs_returning"].set_index("user_type")
+    ttp = d["time_to_purchase"].sort_values("bucket_order")
+    cat = d["categories"]
+    hd = d["hour_dow"]
+    daily = d["daily"]
+
+    new, ret = nvr.loc["New"], nvr.loc["Returning"]
+    insights.append(
+        f"**Returning users are the buyers:** returning sessions convert at **{pct(ret['conversion_rate'], 2)}** "
+        f"vs **{pct(new['conversion_rate'], 2)}** for new sessions ({ret['conversion_rate'] / new['conversion_rate']:.1f}×), "
+        f"and bring {pct(ret['revenue_usd'] / (ret['revenue_usd'] + new['revenue_usd']))} of revenue from "
+        f"{pct(ret['sessions'] / (ret['sessions'] + new['sessions']))} of sessions."
+    )
+    share = ttp["buyers"] / ttp["buyers"].sum()
+    first = share.iloc[0]
+    insights.append(
+        f"**Time to first purchase:** only {pct(first)} of first-time buyers purchase in their very first session; "
+        f"{pct(1 - first)} need at least one more visit, so bringing users back is directly tied to revenue."
+    )
+
+    cat_ok = cat[cat["view_sessions"] >= 1000]
+    if len(cat_ok) >= 2:
+        lo = cat_ok.sort_values("view_to_cart_rate").iloc[0]
+        hi = cat_ok.sort_values("view_to_cart_rate").iloc[-1]
+        insights.append(
+            f"**Category gap:** *{short_category(hi['category'])}* turns {pct(hi['view_to_cart_rate'])} of product views "
+            f"into add-to-carts, while *{short_category(lo['category'])}* manages only {pct(lo['view_to_cart_rate'])} "
+            f"despite {int(lo['view_sessions']):,} viewing sessions."
+        )
+
+    hd_ok = hd[hd["sessions"] >= 200]
+    peak_traffic = hd.groupby("hour")["sessions"].sum().idxmax()
+    best_slot = hd_ok.sort_values("conversion_rate").iloc[-1]
+    by_dow = hd.groupby("day_of_week")[["sessions", "converting_sessions"]].sum()
+    by_dow["cr"] = by_dow["converting_sessions"] / by_dow["sessions"]
+    insights.append(
+        f"**Timing:** traffic peaks around {peak_traffic}:00, but conversion is highest on "
+        f"{best_slot['day_of_week']} around {int(best_slot['hour'])}:00 ({pct(best_slot['conversion_rate'], 2)}); "
+        f"by day, {by_dow['cr'].idxmax()} converts best ({pct(by_dow['cr'].max(), 2)}) and "
+        f"{by_dow['cr'].idxmin()} worst ({pct(by_dow['cr'].min(), 2)})."
+    )
+
+    # Experiment design for the worst funnel step
+    p_base = f.loc[worst_idx, "step_conversion"]
+    n_arm = ab_sample_size(p_base, 0.10)
+    daily_at_step = f.loc[worst_idx - 1, "sessions"] / max(len(daily), 1)
+    days_needed = int(np.ceil(2 * n_arm / daily_at_step)) if daily_at_step else None
+    recs.insert(1,
+        f"**Validate with an A/B test, not a guess.** To detect a 10% relative lift on the {worst_step} rate "
+        f"(baseline {pct(p_base, 2)}) at 95% confidence and 80% power, each variant needs about **{n_arm:,} sessions**, "
+        f"which is roughly **{days_needed} days** of current traffic at that step."
+    )
+    recs.append(
+        f"**Re-engage returning users.** Returning sessions convert {ret['conversion_rate'] / new['conversion_rate']:.1f}× "
+        "better, so retention work (wish-lists, back-in-stock and cart reminders) pays off directly in revenue."
+    )
+
+    findings_md = "### Insights\n" + "\n".join(f"{i + 1}. {s}" for i, s in enumerate(insights))
+    findings_md += "\n\n### Recommendations\n" + "\n".join(f"{i + 1}. {s}" for i, s in enumerate(recs))
+    report[1] = findings_md
+
+    report.append("\n## New vs. returning\n")
+    report.append(d["new_vs_returning"].to_markdown(index=False))
+    report.append("\n\n## Time to first purchase\n")
+    report.append(ttp.to_markdown(index=False))
+    report.append("\n\n![Time to purchase](../images/time_to_purchase.png)\n\n## Product categories\n")
+    report.append(cat.to_markdown(index=False))
+    report.append("\n\n![Categories](../images/category_cart_rate.png)\n\n## Day x hour\n")
+    report.append("![Day x hour](../images/hour_dow_heatmap.png)\n\n## Daily trend\n")
+    report.append("![Daily trend](../images/daily_trend.png)\n")
+    report.append(
+        f"\n## Experiment design\n\nBaseline {worst_step} rate: {pct(p_base, 2)}. Target: +10% relative "
+        f"({pct(p_base * 1.1, 2)}). Alpha 0.05 (two-sided), power 0.80. "
+        f"Required: {n_arm:,} sessions per variant (~{days_needed} days at current traffic).\n"
+    )
+
+    charts.update(daily=daily, hd=hd, cat=cat, ttp=ttp)
     return findings_md, "\n".join(report), charts
 
 
@@ -341,6 +515,10 @@ def main() -> None:
     chart_retention_heatmap(c["mat"])
     chart_retention_curve(c["curve"])
     chart_channels(c["ch"])
+    chart_daily(c["daily"])
+    chart_hour_dow(c["hd"])
+    chart_categories(c["cat"])
+    chart_time_to_purchase(c["ttp"])
 
     (REPORT_DIR / "results.md").write_text(report_md)
     update_readme(findings_md)
