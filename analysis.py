@@ -1,0 +1,351 @@
+"""
+Product Funnel & Retention Analysis
+Google Merchandise Store (GA360 sample) on Google BigQuery.
+
+Usage
+-----
+  # 1) Pull data from BigQuery (needs a GCP project; the free BigQuery sandbox works)
+  python analysis.py --project YOUR_GCP_PROJECT_ID
+
+  # 2) Re-run analysis from the cached CSVs in data/ (no BigQuery needed)
+  python analysis.py
+
+Outputs
+-------
+  data/*.csv           query results
+  images/*.png         charts
+  reports/results.md   full write-up with numbers
+  README.md            "Key Findings" section is refreshed automatically
+"""
+
+import argparse
+import re
+from pathlib import Path
+
+import matplotlib
+
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from scipy.stats import norm
+
+ROOT = Path(__file__).resolve().parent
+SQL_DIR = ROOT / "sql"
+DATA_DIR = ROOT / "data"
+IMG_DIR = ROOT / "images"
+REPORT_DIR = ROOT / "reports"
+README = ROOT / "README.md"
+
+QUERIES = {
+    "overview": "01_data_overview.sql",
+    "funnel": "02_funnel_overall.sql",
+    "funnel_device": "03_funnel_by_device.sql",
+    "retention": "04_retention_cohorts.sql",
+    "channels": "05_channel_performance.sql",
+}
+
+STEPS = ["sessions", "product_views", "add_to_cart", "checkouts", "purchases"]
+STEP_LABELS = ["Session", "Product view", "Add to cart", "Checkout", "Purchase"]
+
+COLORS = {"primary": "#2563eb", "muted": "#94a3b8", "accent": "#dc2626"}
+plt.rcParams.update({"figure.dpi": 120, "axes.spines.top": False, "axes.spines.right": False})
+
+
+# --------------------------------------------------------------------------- data
+def run_queries(project: str) -> None:
+    from google.cloud import bigquery  # imported lazily so cached mode needs no GCP libs
+
+    client = bigquery.Client(project=project)
+    DATA_DIR.mkdir(exist_ok=True)
+    for name, fname in QUERIES.items():
+        print(f"Running {fname} ...")
+        df = client.query((SQL_DIR / fname).read_text()).to_dataframe()
+        df.to_csv(DATA_DIR / f"{name}.csv", index=False)
+    print("Query results saved to data/")
+
+
+def load_data() -> dict:
+    missing = [n for n in QUERIES if not (DATA_DIR / f"{n}.csv").exists()]
+    if missing:
+        raise SystemExit(
+            f"Missing cached data for {missing}. Run once with --project YOUR_GCP_PROJECT_ID first."
+        )
+    return {n: pd.read_csv(DATA_DIR / f"{n}.csv") for n in QUERIES}
+
+
+# ----------------------------------------------------------------------- analysis
+def funnel_table(row: pd.Series) -> pd.DataFrame:
+    counts = [int(row[s]) for s in STEPS]
+    df = pd.DataFrame({"step": STEP_LABELS, "sessions": counts})
+    df["pct_of_sessions"] = df["sessions"] / df["sessions"].iloc[0]
+    df["step_conversion"] = df["sessions"] / df["sessions"].shift(1)
+    df["drop_off"] = 1 - df["step_conversion"]
+    return df
+
+
+def two_proportion_ztest(x1, n1, x2, n2):
+    """Two-sided z-test for difference in proportions + 95% CI of the difference."""
+    p1, p2 = x1 / n1, x2 / n2
+    pooled = (x1 + x2) / (n1 + n2)
+    se_pooled = np.sqrt(pooled * (1 - pooled) * (1 / n1 + 1 / n2))
+    z = (p1 - p2) / se_pooled
+    p_value = 2 * (1 - norm.cdf(abs(z)))
+    se_diff = np.sqrt(p1 * (1 - p1) / n1 + p2 * (1 - p2) / n2)
+    ci = (p1 - p2 - 1.96 * se_diff, p1 - p2 + 1.96 * se_diff)
+    return {"p1": p1, "p2": p2, "diff": p1 - p2, "z": z, "p_value": p_value, "ci": ci, "lift": p1 / p2 if p2 else np.nan}
+
+
+def retention_matrix(ret: pd.DataFrame, end_date: pd.Timestamp) -> pd.DataFrame:
+    ret = ret.copy()
+    ret["cohort_week"] = pd.to_datetime(ret["cohort_week"])
+    mat = ret.pivot(index="cohort_week", columns="week_number", values="retention_rate")
+    mat = mat.reindex(columns=range(0, 13))
+    # Cells the data could have observed but nobody returned -> 0; unobservable cells stay NaN.
+    for cohort in mat.index:
+        for wk in mat.columns:
+            observable = cohort + pd.Timedelta(weeks=wk) <= end_date
+            if observable and pd.isna(mat.loc[cohort, wk]):
+                mat.loc[cohort, wk] = 0.0
+            elif not observable:
+                mat.loc[cohort, wk] = np.nan
+    return mat
+
+
+def weighted_retention_curve(ret: pd.DataFrame, mat: pd.DataFrame) -> pd.Series:
+    sizes = ret.drop_duplicates("cohort_week").copy()
+    sizes["cohort_week"] = pd.to_datetime(sizes["cohort_week"])
+    sizes = sizes.set_index("cohort_week")["cohort_size"].reindex(mat.index)
+    curve = {}
+    for wk in mat.columns:
+        observed = mat[wk].notna()
+        curve[wk] = (mat.loc[observed, wk] * sizes[observed]).sum() / sizes[observed].sum()
+    return pd.Series(curve)
+
+
+# ------------------------------------------------------------------------- charts
+def chart_funnel(f: pd.DataFrame) -> None:
+    fig, ax = plt.subplots(figsize=(8, 4))
+    worst = f["step_conversion"].iloc[1:].idxmin()
+    colors = [COLORS["accent"] if i == worst else COLORS["primary"] for i in f.index]
+    ax.barh(f["step"][::-1], f["sessions"][::-1], color=colors[::-1])
+    for i, (n, pct) in enumerate(zip(f["sessions"][::-1], f["pct_of_sessions"][::-1])):
+        ax.text(n, i, f"  {n:,.0f} ({pct:.1%})", va="center", fontsize=9)
+    ax.set_xlabel("Sessions")
+    ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:,.0f}"))
+    ax.set_title("Conversion funnel (red = biggest step drop-off)")
+    ax.set_xlim(0, f["sessions"].max() * 1.3)
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "funnel_overall.png")
+    plt.close(fig)
+
+
+def chart_funnel_by_device(dev: pd.DataFrame) -> None:
+    fig, ax = plt.subplots(figsize=(8, 4))
+    x = np.arange(len(STEP_LABELS) - 1)
+    width = 0.8 / len(dev)
+    for i, (_, row) in enumerate(dev.iterrows()):
+        f = funnel_table(row)
+        ax.bar(x + i * width, f["step_conversion"].iloc[1:], width, label=row["device"])
+    ax.set_xticks(x + width * (len(dev) - 1) / 2)
+    ax.set_xticklabels([f"→ {s}" for s in STEP_LABELS[1:]])
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.0%}"))
+    ax.set_ylabel("Step conversion rate")
+    ax.set_title("Step-by-step conversion by device")
+    ax.legend(frameon=False)
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "funnel_by_device.png")
+    plt.close(fig)
+
+
+def chart_retention_heatmap(mat: pd.DataFrame) -> None:
+    show = mat.drop(columns=0)
+    fig, ax = plt.subplots(figsize=(10, max(4, 0.28 * len(show))))
+    im = ax.imshow(show.values, aspect="auto", cmap="Blues", vmin=0, vmax=np.nanmax(show.values))
+    ax.set_xticks(range(show.shape[1]))
+    ax.set_xticklabels([f"W{c}" for c in show.columns])
+    ax.set_yticks(range(len(show)))
+    ax.set_yticklabels([d.strftime("%Y-%m-%d") for d in show.index], fontsize=7)
+    ax.set_xlabel("Weeks since first visit")
+    ax.set_ylabel("Cohort (week of first visit)")
+    ax.set_title("Weekly retention by cohort")
+    fig.colorbar(im, ax=ax, format=plt.FuncFormatter(lambda v, _: f"{v:.1%}"))
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "retention_heatmap.png")
+    plt.close(fig)
+
+
+def chart_retention_curve(curve: pd.Series) -> None:
+    fig, ax = plt.subplots(figsize=(8, 3.5))
+    ax.plot(curve.index[1:], curve.values[1:], marker="o", color=COLORS["primary"])
+    ax.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.1%}"))
+    ax.set_xlabel("Weeks since first visit")
+    ax.set_ylabel("Users returning")
+    ax.set_title("Average retention curve (weighted by cohort size)")
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "retention_curve.png")
+    plt.close(fig)
+
+
+def chart_channels(ch: pd.DataFrame) -> None:
+    ch = ch.sort_values("conversion_rate")
+    fig, ax = plt.subplots(figsize=(8, 4))
+    ax.barh(ch["channel"], ch["conversion_rate"], color=COLORS["primary"])
+    for i, (cr, s) in enumerate(zip(ch["conversion_rate"], ch["sessions"])):
+        ax.text(cr, i, f"  {cr:.2%}  ({s:,} sessions)", va="center", fontsize=8)
+    ax.xaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.1%}"))
+    ax.set_xlim(0, ch["conversion_rate"].max() * 1.5)
+    ax.set_title("Session conversion rate by acquisition channel")
+    fig.tight_layout()
+    fig.savefig(IMG_DIR / "channel_conversion.png")
+    plt.close(fig)
+
+
+# ------------------------------------------------------------------------ report
+def pct(x, digits=1):
+    return f"{x:.{digits}%}"
+
+
+def build_findings(d: dict) -> tuple[str, str]:
+    ov = d["overview"].iloc[0]
+    f = funnel_table(d["funnel"].iloc[0])
+    dev = d["funnel_device"]
+    ch = d["channels"]
+
+    # Funnel
+    worst_idx = f["step_conversion"].iloc[1:].idxmin()
+    worst_step = f"{f.loc[worst_idx - 1, 'step']} → {f.loc[worst_idx, 'step']}"
+    worst_drop = f.loc[worst_idx, "drop_off"]
+    cart_to_purchase = f.loc[4, "sessions"] / f.loc[2, "sessions"] if f.loc[2, "sessions"] else np.nan
+
+    # Device significance test (desktop vs mobile, any purchase in session)
+    dv = dev.set_index("device")
+    test = None
+    if {"desktop", "mobile"} <= set(dv.index):
+        test = two_proportion_ztest(
+            dv.loc["desktop", "any_purchase_sessions"], dv.loc["desktop", "sessions"],
+            dv.loc["mobile", "any_purchase_sessions"], dv.loc["mobile", "sessions"],
+        )
+
+    # Retention
+    end_date = pd.to_datetime(ov["end_date"])
+    mat = retention_matrix(d["retention"], end_date)
+    curve = weighted_retention_curve(d["retention"], mat)
+
+    # Channels (ignore tiny channels)
+    big = ch[ch["sessions"] >= 1000].sort_values("conversion_rate", ascending=False)
+    best, worst_ch = big.iloc[0], big.iloc[-1]
+    top_volume = ch.sort_values("sessions", ascending=False).iloc[0]
+
+    insights = [
+        f"**Scale:** {int(ov['sessions']):,} sessions from {int(ov['users']):,} users "
+        f"({ov['start_date']} to {ov['end_date']}); overall session conversion was "
+        f"**{pct(ov['session_conversion_rate'], 2)}** and revenue was **${ov['revenue_usd']:,.0f}**.",
+        f"**Biggest funnel leak:** {worst_step}, where **{pct(worst_drop)}** of sessions drop off. "
+        f"Only {pct(f.loc[1, 'pct_of_sessions'])} of sessions ever view a product, and "
+        f"{pct(f.loc[4, 'pct_of_sessions'], 2)} complete the full funnel.",
+        f"**Cart → purchase:** {pct(cart_to_purchase)} of sessions that add to cart go on to buy.",
+    ]
+    if test:
+        sig = "statistically significant" if test["p_value"] < 0.05 else "not statistically significant"
+        p_text = "p < 0.001" if test["p_value"] < 0.001 else f"p = {test['p_value']:.3f}"
+        insights.append(
+            f"**Device gap:** desktop converts at **{pct(test['p1'], 2)}** vs mobile **{pct(test['p2'], 2)}** "
+            f"({test['lift']:.1f}× higher). The difference is {sig} "
+            f"(two-proportion z = {test['z']:.1f}, {p_text}; 95% CI of difference "
+            f"{test['ci'][0]:.2%} to {test['ci'][1]:.2%})."
+        )
+    insights += [
+        f"**Retention:** on average only **{pct(curve[1])}** of new users return in week 1 and "
+        f"**{pct(curve[4])}** in week 4, so the store relies heavily on new-user acquisition.",
+        f"**Channels:** {top_volume['channel']} brings the most traffic ({int(top_volume['sessions']):,} sessions), "
+        f"but **{best['channel']}** converts best ({pct(best['conversion_rate'], 2)}) while "
+        f"**{worst_ch['channel']}** converts worst ({pct(worst_ch['conversion_rate'], 2)}).",
+    ]
+
+    step_actions = {
+        "Product view": "improve product discovery from landing and home pages (search, recommendations, clearer navigation)",
+        "Add to cart": "strengthen product pages (price clarity, reviews, stock and delivery info, a prominent add-to-cart button)",
+        "Checkout": "reduce cart abandonment (show total cost early, shipping-cost transparency, cart reminders)",
+        "Purchase": "simplify checkout (guest checkout, fewer form fields, more payment options)",
+    }
+    recs = [
+        f"**Fix the {worst_step} step first:** {step_actions[f.loc[worst_idx, 'step']]}. It loses the most "
+        "users, so even small gains there carry through the rest of the funnel.",
+    ]
+    if test and test["p_value"] < 0.05 and test["diff"] > 0:
+        recs.append(
+            "**Mobile experience audit.** Mobile converts significantly below desktop; review the mobile "
+            "product page, cart and checkout flow and track mobile step conversion weekly."
+        )
+    recs += [
+        "**Week-1 re-engagement.** Most new users never come back; trigger a reminder or offer within the first "
+        f"7 days and measure the lift against the {pct(curve[1])} week-1 baseline.",
+        f"**Shift budget toward {best['channel']}**, and investigate why {worst_ch['channel']} traffic does not "
+        "convert (landing pages, audience targeting).",
+    ]
+
+    findings_md = "### Insights\n" + "\n".join(f"{i + 1}. {s}" for i, s in enumerate(insights))
+    findings_md += "\n\n### Recommendations\n" + "\n".join(f"{i + 1}. {s}" for i, s in enumerate(recs))
+
+    # Detailed report
+    report = ["# Results: Product Funnel & Retention Analysis\n", findings_md, "\n## Funnel\n"]
+    ft = f.copy()
+    for c in ["pct_of_sessions", "step_conversion", "drop_off"]:
+        ft[c] = ft[c].map(lambda v: "" if pd.isna(v) else pct(v))
+    report.append(ft.to_markdown(index=False))
+    report.append("\n\n![Funnel](../images/funnel_overall.png)\n\n## Funnel by device\n")
+    report.append(dev.to_markdown(index=False))
+    report.append("\n\n![Funnel by device](../images/funnel_by_device.png)\n\n## Retention\n")
+    report.append("Average retention (weighted by cohort size):\n\n")
+    report.append(
+        pd.DataFrame({"week": curve.index, "retention": curve.map(lambda v: pct(v, 2)).values})
+        .to_markdown(index=False)
+    )
+    report.append("\n\n![Retention curve](../images/retention_curve.png)\n\n![Retention heatmap](../images/retention_heatmap.png)\n")
+    report.append("\n## Channels\n")
+    report.append(ch.to_markdown(index=False))
+    report.append("\n\n![Channels](../images/channel_conversion.png)\n")
+
+    charts = dict(f=f, dev=dev, mat=mat, curve=curve, ch=ch)
+    return findings_md, "\n".join(report), charts
+
+
+def update_readme(findings_md: str) -> None:
+    text = README.read_text()
+    new = re.sub(
+        r"<!-- FINDINGS:START -->.*?<!-- FINDINGS:END -->",
+        f"<!-- FINDINGS:START -->\n{findings_md}\n<!-- FINDINGS:END -->",
+        text,
+        flags=re.S,
+    )
+    README.write_text(new)
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--project", help="GCP project ID used to run (and bill) BigQuery queries")
+    args = parser.parse_args()
+
+    if args.project:
+        run_queries(args.project)
+
+    IMG_DIR.mkdir(exist_ok=True)
+    REPORT_DIR.mkdir(exist_ok=True)
+
+    data = load_data()
+    findings_md, report_md, c = build_findings(data)
+
+    chart_funnel(c["f"])
+    chart_funnel_by_device(c["dev"])
+    chart_retention_heatmap(c["mat"])
+    chart_retention_curve(c["curve"])
+    chart_channels(c["ch"])
+
+    (REPORT_DIR / "results.md").write_text(report_md)
+    update_readme(findings_md)
+    print("Done: charts in images/, report in reports/results.md, README findings updated.")
+
+
+if __name__ == "__main__":
+    main()
