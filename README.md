@@ -6,7 +6,7 @@ This project answers those product questions with **one year of real Google Anal
 **app analytics module** (Truecaller vs OTP login, exit screens, session duration, tap heatmaps)
 and an **LLM-powered insights assistant** in an interactive dashboard.
 
-**🔗 Live dashboard: https://sachin-product-funnel.streamlit.app**
+**🔗 Live dashboard: https://sachin-funnel-analytics.streamlit.app**
 
 ![Funnel](images/funnel_overall.png)
 
