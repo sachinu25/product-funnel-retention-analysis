@@ -47,7 +47,7 @@ QUERIES = {
     "time_to_purchase": "07_time_to_purchase.sql",
     "categories": "08_category_funnel.sql",
     "hour_dow": "09_hour_dow_conversion.sql",
-    "daily": "10_daily_kpis.sql",
+    "weekly": "10_weekly_kpis.sql",
 }
 
 STEPS = ["sessions", "product_views", "add_to_cart", "checkouts", "purchases"]
@@ -118,7 +118,8 @@ def retention_matrix(ret: pd.DataFrame, end_date: pd.Timestamp) -> pd.DataFrame:
     # Cells the data could have observed but nobody returned -> 0; unobservable cells stay NaN.
     for cohort in mat.index:
         for wk in mat.columns:
-            observable = cohort + pd.Timedelta(weeks=wk) <= end_date
+            # a week counts only if all 7 days of it are inside the data window
+            observable = cohort + pd.Timedelta(weeks=wk + 1) - pd.Timedelta(days=1) <= end_date
             if observable and pd.isna(mat.loc[cohort, wk]):
                 mat.loc[cohort, wk] = 0.0
             elif not observable:
@@ -215,24 +216,30 @@ def chart_channels(ch: pd.DataFrame) -> None:
     plt.close(fig)
 
 
-def chart_daily(daily: pd.DataFrame) -> None:
-    daily = daily.copy()
-    daily["day"] = pd.to_datetime(daily["day"])
+def full_weeks(weekly: pd.DataFrame, end_date) -> pd.DataFrame:
+    """Drop the last week if the data window ends before it is complete."""
+    w = weekly.copy()
+    w["week"] = pd.to_datetime(w["week"])
+    return w[w["week"] + pd.Timedelta(days=6) <= pd.to_datetime(end_date)]
+
+
+def chart_weekly(weekly: pd.DataFrame) -> None:
+    daily = weekly.rename(columns={"week": "day"})
     fig, ax1 = plt.subplots(figsize=(10, 4))
-    ax1.plot(daily["day"], daily["sessions"], color=COLORS["muted"], lw=0.8, label="Daily sessions")
-    ax1.plot(daily["day"], daily["sessions_7d_avg"], color=COLORS["primary"], lw=2, label="7-day avg sessions")
+    ax1.plot(daily["day"], daily["sessions"], color=COLORS["muted"], lw=1, label="Weekly sessions")
+    ax1.plot(daily["day"], daily["sessions_4w_avg"], color=COLORS["primary"], lw=2, label="4-week avg sessions")
     ax1.set_ylabel("Sessions")
     ax2 = ax1.twinx()
-    ax2.plot(daily["day"], daily["conversion_rate_7d"], color=COLORS["accent"], lw=2, label="7-day conversion rate")
+    ax2.plot(daily["day"], daily["conversion_rate_4w"], color=COLORS["accent"], lw=2, label="4-week conversion rate")
     ax2.yaxis.set_major_formatter(plt.FuncFormatter(lambda v, _: f"{v:.1%}"))
-    ax2.set_ylabel("Conversion rate (7-day)")
+    ax2.set_ylabel("Conversion rate (4-week)")
     ax2.spines["right"].set_visible(True)
     lines = ax1.get_legend_handles_labels()[0] + ax2.get_legend_handles_labels()[0]
     labels = ax1.get_legend_handles_labels()[1] + ax2.get_legend_handles_labels()[1]
     ax1.legend(lines, labels, frameon=False, loc="upper left", fontsize=8)
-    ax1.set_title("Traffic vs. conversion over time")
+    ax1.set_title("Weekly traffic vs. conversion")
     fig.tight_layout()
-    fig.savefig(IMG_DIR / "daily_trend.png")
+    fig.savefig(IMG_DIR / "weekly_trend.png")
     plt.close(fig)
 
 
@@ -344,8 +351,8 @@ def build_findings(d: dict) -> tuple[str, str]:
         insights.append(
             f"**Device gap:** desktop converts at **{pct(test['p1'], 2)}** vs mobile **{pct(test['p2'], 2)}** "
             f"({test['lift']:.1f}× higher). The difference is {sig} "
-            f"(two-proportion z = {test['z']:.1f}, {p_text}; 95% CI of difference "
-            f"{test['ci'][0]:.2%} to {test['ci'][1]:.2%})."
+            f"(two-proportion z = {test['z']:.1f}, {p_text}; 95% CI of the difference "
+            f"{test['ci'][0] * 100:.2f} to {test['ci'][1] * 100:.2f} percentage points)."
         )
     insights += [
         f"**Retention:** on average only **{pct(curve[1])}** of new users return in week 1 and "
@@ -366,9 +373,17 @@ def build_findings(d: dict) -> tuple[str, str]:
         "users, so even small gains there carry through the rest of the funnel.",
     ]
     if test and test["p_value"] < 0.05 and test["diff"] > 0:
+        fd, fm = funnel_table(dv.loc["desktop"]), funnel_table(dv.loc["mobile"])
+        ratio = (fm["step_conversion"] / fd["step_conversion"]).iloc[1:]
+        k = ratio.idxmin()
+        gap_step = f"{fd.loc[k - 1, 'step']} → {fd.loc[k, 'step']}"
+        insights.append(
+            f"**Where mobile loses:** the widest mobile-vs-desktop gap is at **{gap_step}** "
+            f"({pct(fm.loc[k, 'step_conversion'])} on mobile vs {pct(fd.loc[k, 'step_conversion'])} on desktop)."
+        )
         recs.append(
-            "**Mobile experience audit.** Mobile converts significantly below desktop; review the mobile "
-            "product page, cart and checkout flow and track mobile step conversion weekly."
+            f"**Mobile {gap_step} audit.** Mobile falls furthest behind desktop at {gap_step}; "
+            "simplify that mobile step (fewer form fields, wallet payments, sticky call-to-action) and track it weekly."
         )
     recs += [
         "**Week-1 re-engagement.** Most new users never come back; trigger a reminder or offer within the first "
@@ -409,7 +424,9 @@ def extend_findings(d, f, worst_idx, worst_step, insights, recs, report, charts)
     ttp = d["time_to_purchase"].sort_values("bucket_order")
     cat = d["categories"]
     hd = d["hour_dow"]
-    daily = d["daily"]
+    ov = d["overview"].iloc[0]
+    weekly = full_weeks(d["weekly"], ov["end_date"])
+    n_days = (pd.to_datetime(ov["end_date"]) - pd.to_datetime(ov["start_date"])).days + 1
 
     new, ret = nvr.loc["New"], nvr.loc["Returning"]
     insights.append(
@@ -447,10 +464,20 @@ def extend_findings(d, f, worst_idx, worst_step, insights, recs, report, charts)
         f"{by_dow['cr'].idxmin()} worst ({pct(by_dow['cr'].min(), 2)})."
     )
 
+    # Traffic vs conversion over time
+    pk = weekly.loc[weekly["sessions_4w_avg"].idxmax()]
+    avg_sessions = weekly["sessions"].mean()
+    overall_cr = weekly["converting_sessions"].sum() / weekly["sessions"].sum()
+    insights.append(
+        f"**More traffic, lower intent:** the 4-week average peaked at {pk['sessions_4w_avg']:,.0f} sessions/week "
+        f"(week of {pd.to_datetime(pk['week']):%d %b %Y}, {pk['sessions_4w_avg'] / avg_sessions - 1:+.0%} vs the yearly "
+        f"average) while 4-week conversion fell to {pct(pk['conversion_rate_4w'], 2)} vs {pct(overall_cr, 2)} overall."
+    )
+
     # Experiment design for the worst funnel step
     p_base = f.loc[worst_idx, "step_conversion"]
     n_arm = ab_sample_size(p_base, 0.10)
-    daily_at_step = f.loc[worst_idx - 1, "sessions"] / max(len(daily), 1)
+    daily_at_step = f.loc[worst_idx - 1, "sessions"] / n_days
     days_needed = int(np.ceil(2 * n_arm / daily_at_step)) if daily_at_step else None
     recs.insert(1,
         f"**Validate with an A/B test, not a guess.** To detect a 10% relative lift on the {worst_step} rate "
@@ -473,15 +500,15 @@ def extend_findings(d, f, worst_idx, worst_step, insights, recs, report, charts)
     report.append("\n\n![Time to purchase](../images/time_to_purchase.png)\n\n## Product categories\n")
     report.append(cat.to_markdown(index=False))
     report.append("\n\n![Categories](../images/category_cart_rate.png)\n\n## Day x hour\n")
-    report.append("![Day x hour](../images/hour_dow_heatmap.png)\n\n## Daily trend\n")
-    report.append("![Daily trend](../images/daily_trend.png)\n")
+    report.append("![Day x hour](../images/hour_dow_heatmap.png)\n\n## Weekly trend\n")
+    report.append("![Weekly trend](../images/weekly_trend.png)\n")
     report.append(
         f"\n## Experiment design\n\nBaseline {worst_step} rate: {pct(p_base, 2)}. Target: +10% relative "
         f"({pct(p_base * 1.1, 2)}). Alpha 0.05 (two-sided), power 0.80. "
         f"Required: {n_arm:,} sessions per variant (~{days_needed} days at current traffic).\n"
     )
 
-    charts.update(daily=daily, hd=hd, cat=cat, ttp=ttp)
+    charts.update(weekly=weekly, hd=hd, cat=cat, ttp=ttp)
     return findings_md, "\n".join(report), charts
 
 
@@ -515,7 +542,7 @@ def main() -> None:
     chart_retention_heatmap(c["mat"])
     chart_retention_curve(c["curve"])
     chart_channels(c["ch"])
-    chart_daily(c["daily"])
+    chart_weekly(c["weekly"])
     chart_hour_dow(c["hd"])
     chart_categories(c["cat"])
     chart_time_to_purchase(c["ttp"])

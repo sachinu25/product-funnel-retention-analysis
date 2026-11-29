@@ -1,0 +1,6 @@
+bucket_order,sessions_to_first_purchase,buyers,avg_days_to_purchase
+1,1st session,4466,0.5
+2,2nd session,2182,8.0
+3,3rd-5th,1930,18.1
+4,6th-10th,415,33.0
+5,11th+,93,66.0

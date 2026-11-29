@@ -1,0 +1,7 @@
+bucket_order,duration_bucket,first_sessions,returning_sessions,avg_screens
+1,<30s,5315,12782,1.3
+2,30s-1m,2545,10719,2.2
+3,1-3m,6371,21919,3.6
+4,3-10m,5240,19783,6.6
+5,10-20m,513,1875,13.2
+6,20m+,16,61,21.4
